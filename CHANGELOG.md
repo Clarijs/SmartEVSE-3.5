@@ -17,6 +17,12 @@ Every change is added to **Unreleased** first; at the next release that section 
     one extra safety net: when the link is up but nothing at all is received for 30 s, the receiver is
     restarted.
   - Virtual meters no longer claim Modbus responses (c2c5568, SmartEVSE/SmartEVSE-3#160).
+- **Fix: Ethernet stayed down until a reboot.** On 28 Nov the charger lost Ethernet at 17:20 with the
+  cable plugged in (switch port LEDs off) and ran on Wi-Fi for two days; only a reboot, which resets the
+  CH390D at start-up, brought the link back. Nothing in the driver reset the chip once the link was down.
+  Now: if the PHY has link but the MAC does not (`NSR.LINKST`) for 10 s, the MAC is restarted; if the link
+  stays down for 60 s, the chip is fully reset (PHY powered up, auto-negotiation restarted), repeated every
+  2 minutes. With the cable really unplugged this is harmless.
 - **Fix: a current override could exceed the cable limit.** On the socket version the charge current is
   capped to the cable's rating (proximity pin), and an OCPP limit can lower it further; a current override
   (REST `override_current`, MQTT `Set/CurrentOverride`, Home Assistant *Charge Current Override*, EVCC)

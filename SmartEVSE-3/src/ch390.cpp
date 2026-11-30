@@ -758,6 +758,7 @@ static esp_err_t ch390_phy_get_link(esp_eth_phy_t *phy) {
     p->eth->phy_reg_read(p->eth, p->addr, PHY_BMSR, &bmsr);
 
     eth_link_t new_link = (bmsr & BMSR_LINK) ? ETH_LINK_UP : ETH_LINK_DOWN;
+    bool mac_mismatch = false;
     if (new_link == ETH_LINK_UP) {
         // Cross-check the MAC's own link status (NSR.LINKST). If the PHY says
         // up but the MAC has lost link, only a stop/start cycle re-arms it;
@@ -770,6 +771,43 @@ static esp_err_t ch390_phy_get_link(esp_eth_phy_t *phy) {
         }
         if (!(nsr & NSR_LINKST)) {
             new_link = ETH_LINK_DOWN;
+            mac_mismatch = true;
+        }
+    }
+
+    // Clarijs: re-arm the chip when the link stays down. On 28 Nov Ethernet was
+    // lost at 17:20 with the cable plugged in, the switch port LEDs were off and
+    // only a reboot (chip reset at start-up) brought the link back; the charger
+    // ran on Wi-Fi for two days. Nothing in the driver resets the PHY/MAC once the
+    // link is down, so do it here:
+    //  - PHY up but MAC link (NSR.LINKST) down for 10 s: stop/start the MAC;
+    //  - link down for 60 s (PHY or MAC): full chip reset, which also powers the
+    //    PHY up and restarts auto-negotiation; repeated every 2 minutes.
+    // With the cable really unplugged (e.g. on purpose on Wi-Fi) this is harmless.
+    {
+        static int64_t down_since_ms = 0;
+        static int64_t last_reset_ms = 0;
+        static bool mac_restarted = false;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (new_link == ETH_LINK_UP) {
+            down_since_ms = 0;
+            mac_restarted = false;
+        } else if (s_emac) {
+            if (!down_since_ms) down_since_ms = now_ms;
+            if (mac_mismatch && !mac_restarted && now_ms - down_since_ms > 10000) {
+                _LOG_A("CH390: PHY link up but MAC link down for 10 s, restarting MAC\n");
+                CH390_LOCK(s_emac);
+                ch390_rx_resync_locked(s_emac);              // stop/start
+                CH390_UNLOCK(s_emac);
+                mac_restarted = true;
+            } else if (now_ms - down_since_ms > 60000 && now_ms - last_reset_ms > 120000) {
+                _LOG_A("CH390: link down for %lld s, resetting the chip\n", (long long)((now_ms - down_since_ms) / 1000));
+                CH390_LOCK(s_emac);
+                if (ch390_reset_and_reinit_locked(s_emac)) ch390_start_locked(s_emac);
+                CH390_UNLOCK(s_emac);
+                last_reset_ms = now_ms;
+                mac_restarted = false;
+            }
         }
     }
     if (p->link != new_link) {
