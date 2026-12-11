@@ -135,6 +135,16 @@ static volatile bool s_force_link_down = false;
 static uint8_t s_desyncSeen;   // consecutive suspicious "no packet" observations
 static bool s_staleCheck;      // SRAM may hold stale frames after RST_RX
 
+// Link supervisor state. esp_eth only reports the link; nothing resets the
+// chip when it is lost. A software reset is what a reboot runs and it recovers the link
+static uint32_t s_linkDownSince;    // millis() when the link was first seen down
+static uint32_t s_nextLinkReset;    // earliest next chip reset while down
+static uint32_t s_bootMs;           // driver start time (boot grace)
+static volatile uint8_t s_mismatchCount;  // consecutive PHY-up/MAC-down polls
+
+#define CH390_LINK_RESET_MS    5000   // link down this long -> reset the chip
+#define CH390_LINK_RETRY_MS   30000   // repeat while it stays down
+
 
 #define CH390_LOCK(emac)   xSemaphoreTake((emac)->spi_lock, portMAX_DELAY)
 #define CH390_UNLOCK(emac) xSemaphoreGive((emac)->spi_lock)
@@ -237,6 +247,35 @@ static bool ch390_reset_and_reinit_locked(emac_ch390_t *emac) {
     return true;
 }
 
+// Link supervisor, called once per second from network_loop(). 
+void ch390_link_supervise(void) {
+    emac_ch390_t *emac = s_emac;
+    if (!emac) return;
+    uint32_t now = millis();
+    if (now - s_bootMs < 30000) return;   // boot grace: link may still be training
+    if (EthConnected) {
+        s_linkDownSince = 0;
+        return;
+    }
+    if (!s_linkDownSince) s_linkDownSince = now;
+    // A PHY-up/MAC-down mismatch is a chip state error, reset chip.
+    bool mismatch = (s_mismatchCount >= 2);
+    if (!mismatch && now - s_linkDownSince < CH390_LINK_RESET_MS) return;
+    if ((int32_t)(now - s_nextLinkReset) < 0) return;
+
+    s_nextLinkReset = now + CH390_LINK_RETRY_MS;
+    if (mismatch) {
+        s_mismatchCount = 0;
+        _LOG_A("CH390: link mismatch, resetting chip\n");
+    } else {
+        _LOG_A("CH390: link down, resetting chip\n");
+    }
+    CH390_LOCK(emac);
+    ch390_reset_and_reinit_locked(emac);
+    ch390_start_locked(emac);
+    CH390_UNLOCK(emac);
+}
+
 // ISR handler — notifies rx task on CH390 interrupt
 static void IRAM_ATTR ch390_isr_handler(void *arg) {
     emac_ch390_t *emac = (emac_ch390_t *)arg;
@@ -327,6 +366,7 @@ static esp_err_t ch390_mac_init(esp_eth_mac_t *mac) {
         _LOG_A("CH390: chip init failed — check SPI wiring\n");
     }
     CH390_UNLOCK(emac);
+    s_bootMs = millis();   // baseline for the link supervisor
 
     // Configure INT pin as input with pull-down (active high from CH390, matching INTCR config)
     gpio_set_direction((gpio_num_t)CH390_INT, GPIO_MODE_INPUT);
@@ -758,11 +798,10 @@ static esp_err_t ch390_phy_get_link(esp_eth_phy_t *phy) {
     p->eth->phy_reg_read(p->eth, p->addr, PHY_BMSR, &bmsr);
 
     eth_link_t new_link = (bmsr & BMSR_LINK) ? ETH_LINK_UP : ETH_LINK_DOWN;
-    bool mac_mismatch = false;
     if (new_link == ETH_LINK_UP) {
-        // Cross-check the MAC's own link status (NSR.LINKST). If the PHY says
-        // up but the MAC has lost link, only a stop/start cycle re-arms it;
-        // reporting down here makes the next poll report up and do exactly that.
+        // Cross-check the MAC's own link status (NSR.LINKST). A PHY-up/MAC-down
+        // mismatch is reported as down; the link supervisor resets the chip if
+        // it persists.
         uint8_t nsr = 0;
         if (s_emac) {
             CH390_LOCK(s_emac);
@@ -771,44 +810,13 @@ static esp_err_t ch390_phy_get_link(esp_eth_phy_t *phy) {
         }
         if (!(nsr & NSR_LINKST)) {
             new_link = ETH_LINK_DOWN;
-            mac_mismatch = true;
+            _LOG_W("CH390: link mismatch (phy up, mac down)\n");
+            if (s_mismatchCount < 255) s_mismatchCount++;
+        } else {
+            s_mismatchCount = 0;
         }
-    }
-
-    // Clarijs: re-arm the chip when the link stays down. On 28 Nov Ethernet was
-    // lost at 17:20 with the cable plugged in, the switch port LEDs were off and
-    // only a reboot (chip reset at start-up) brought the link back; the charger
-    // ran on Wi-Fi for two days. Nothing in the driver resets the PHY/MAC once the
-    // link is down, so do it here:
-    //  - PHY up but MAC link (NSR.LINKST) down for 10 s: stop/start the MAC;
-    //  - link down for 60 s (PHY or MAC): full chip reset, which also powers the
-    //    PHY up and restarts auto-negotiation; repeated every 2 minutes.
-    // With the cable really unplugged (e.g. on purpose on Wi-Fi) this is harmless.
-    {
-        static int64_t down_since_ms = 0;
-        static int64_t last_reset_ms = 0;
-        static bool mac_restarted = false;
-        int64_t now_ms = esp_timer_get_time() / 1000;
-        if (new_link == ETH_LINK_UP) {
-            down_since_ms = 0;
-            mac_restarted = false;
-        } else if (s_emac) {
-            if (!down_since_ms) down_since_ms = now_ms;
-            if (mac_mismatch && !mac_restarted && now_ms - down_since_ms > 10000) {
-                _LOG_A("CH390: PHY link up but MAC link down for 10 s, restarting MAC\n");
-                CH390_LOCK(s_emac);
-                ch390_rx_resync_locked(s_emac);              // stop/start
-                CH390_UNLOCK(s_emac);
-                mac_restarted = true;
-            } else if (now_ms - down_since_ms > 60000 && now_ms - last_reset_ms > 120000) {
-                _LOG_A("CH390: link down for %lld s, resetting the chip\n", (long long)((now_ms - down_since_ms) / 1000));
-                CH390_LOCK(s_emac);
-                if (ch390_reset_and_reinit_locked(s_emac)) ch390_start_locked(s_emac);
-                CH390_UNLOCK(s_emac);
-                last_reset_ms = now_ms;
-                mac_restarted = false;
-            }
-        }
+    } else {
+        s_mismatchCount = 0;
     }
     if (p->link != new_link) {
         // When link comes up, report speed/duplex before link state

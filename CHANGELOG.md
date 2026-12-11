@@ -7,7 +7,7 @@ Every change is added to **Unreleased** first; at the next release that section 
 
 ## Unreleased
 
-- **Merged dingo35 master** (up to c2c5568):
+- **Merged dingo35 master** (up to ceaf21b):
   - **Ethernet (CH390D): upstream hardening by Michael Stegen** (591519f), which replaces this fork's own
     RX workaround: the FIFO is reset with RX stopped, a "frame ready" flag with nothing readable is only
     acted on when the read and write pointers really differ (no needless restarts on an empty FIFO),
@@ -17,12 +17,16 @@ Every change is added to **Unreleased** first; at the next release that section 
     one extra safety net: when the link is up but nothing at all is received for 30 s, the receiver is
     restarted.
   - Virtual meters no longer claim Modbus responses (c2c5568, SmartEVSE/SmartEVSE-3#160).
+  - Home Assistant: "EV Time Until Full" announces its unit as `min` instead of `m` (#447).
+  - Wi-Fi connects to the strongest access point when several broadcast the same network (#451).
+  - RFID: a 1-Wire RFID reader can also be connected to the EXT port (ceaf21b). A reader on the SW
+    connector works as before.
 - **Fix: Ethernet stayed down until a reboot.** On 28 Nov the charger lost Ethernet at 17:20 with the
   cable plugged in (switch port LEDs off) and ran on Wi-Fi for two days; only a reboot, which resets the
-  CH390D at start-up, brought the link back. Nothing in the driver reset the chip once the link was down.
-  Now: if the PHY has link but the MAC does not (`NSR.LINKST`) for 10 s, the MAC is restarted; if the link
-  stays down for 60 s, the chip is fully reset (PHY powered up, auto-negotiation restarted), repeated every
-  2 minutes. With the cable really unplugged this is harmless.
+  CH390D at start-up, brought the link back. After this fork's report Michael Stegen added a link
+  supervisor upstream (97314b7), which replaces this fork's own version: when the link stays down for 5 s
+  the chip is reset (repeated every 30 s), and when the PHY has link but the MAC does not for two polls in
+  a row the chip is reset immediately. With the cable really unplugged this is harmless.
 - **Fix: a current override could exceed the cable limit.** On the socket version the charge current is
   capped to the cable's rating (proximity pin), and an OCPP limit can lower it further; a current override
   (REST `override_current`, MQTT `Set/CurrentOverride`, Home Assistant *Charge Current Override*, EVCC)
